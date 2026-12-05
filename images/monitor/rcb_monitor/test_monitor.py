@@ -2140,6 +2140,35 @@ def test_real_pidfd():
         shutil.rmtree(rec, ignore_errors=True)
 
 
+def test_render_threads():
+    """inject.render_threads: LP_NUM_THREADS = ceil(cpus), at least 1, as generated lines, on every capped service but the
+    monitor; a service whose environment or image sets it keeps its own; idempotent through render_compose."""
+    d = Path(tempfile.mkdtemp(prefix="rcb-rt-"))
+    try:
+        (d / "own").mkdir()
+        (d / "own" / "Dockerfile").write_text("FROM x\nENV A=1 LP_NUM_THREADS=4\n")
+        text = ("services:\n  main:\n    pids_limit: 64\n  sim:\n    cpus: 2.5\n    environment:\n      A: \"1\"\n"
+                "  lst:\n    cpus: 0.5\n    environment:\n      - A=1\n  kept:\n    cpus: 2\n    environment:\n"
+                "      LP_NUM_THREADS: \"1\"\n  img:\n    cpus: 2\n    build:\n      context: own\n  nocap:\n    image: x\n"
+                "  rcb_monitor:\n    cpus: 0.5\n")
+        out = inject.render_threads(text, {"main": 4, "sim": 2.5, "lst": 0.5, "kept": 2, "img": 2, "rcb_monitor": 0.5}, d)
+        M = inject.MARK
+        want = ("services:\n  main:\n"
+                f"    environment:   {M}\n      LP_NUM_THREADS: \"4\"   {M}\n    pids_limit: 64\n"
+                f"  sim:\n    cpus: 2.5\n    environment:\n      LP_NUM_THREADS: \"3\"   {M}\n      A: \"1\"\n"
+                f"  lst:\n    cpus: 0.5\n    environment:\n      - LP_NUM_THREADS=1   {M}\n      - A=1\n"
+                "  kept:\n    cpus: 2\n    environment:\n      LP_NUM_THREADS: \"1\"\n  img:\n    cpus: 2\n    build:\n"
+                "      context: own\n  nocap:\n    image: x\n  rcb_monitor:\n    cpus: 0.5\n")
+        check(out == want, f"render_threads: main / sim (2.5 -> 3) / list (0.5 -> 1); kept, image ENV, no cap and the "
+                           f"monitor untouched:\n{out}")
+        check(inject.strip_generated(out.splitlines(keepends=True)) == text.splitlines(keepends=True),
+              "strip_generated removes exactly what render_threads added")
+        check(inject.render_threads_value(0.25) == 1 and inject.render_threads_value(None) is None
+              and inject.render_threads_value(16) == 16, "the value: ceil, at least 1, none without a cap")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def main():
     for t in (test_classify_race, test_dead_leader_and_zombies, test_disk_walk, test_disk_baseline, test_backstop_memory,
               test_backstop_pids, test_backstop_cpu, test_backstop_gpu, test_backstop_disk, test_runtime_first,
@@ -2148,7 +2177,7 @@ def main():
               test_clock_and_beacon, test_session_log_copy, test_stop_without_cgroup,
               test_throttle_restart_and_ownership, test_review6_minor, test_pids_zombies_for_good, test_throttle_churn,
               test_throttle_controller, test_emergency_never_blocks, test_cumulative_cpu, test_write_errors,
-              test_real_pidfd):
+              test_real_pidfd, test_render_threads):
         t()
     shutil.rmtree(os.environ["RCB_MONITOR_RECORD"], ignore_errors=True)
     print("rcb_monitor test_monitor: ok")
