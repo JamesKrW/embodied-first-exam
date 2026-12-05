@@ -381,28 +381,67 @@ def is_generated(text: str) -> bool:
 # --------------------------------------------------------------------------------------------------- renderer threads
 RENDER_THREADS = "LP_NUM_THREADS"   # Mesa llvmpipe (EGL / GLX, OSMesa) and lavapipe (Vulkan): the rasterizer's threads
 IMAGES = SRC.parents[1]             # images/<name>/Dockerfile: the EFE base images
-EFE_IMAGE_RE = re.compile(r"^\s*FROM\s+(?:--\S+\s+)*ghcr\.io/mll-lab-nu/efe(?:-private)?:([a-z0-9]+(?:-[a-z0-9]+)*?)-\d+\.\d+\.\d+",
-                          re.M | re.I)
-SETS_LP_RE = re.compile(rf"(?m)^\s*(?:ENV|ARG)\b[^\n]*\b{RENDER_THREADS}\b")
+# an EFE base image: ghcr.io/mll-lab-nu/efe[-private]:<name>-<version>[-<stage>] (images/<name>/Dockerfile, its stage)
+EFE_IMAGE_RE = re.compile(r"^ghcr\.io/mll-lab-nu/efe(?:-private)?:([a-z0-9]+(?:-[a-z0-9]+)*?)-\d+\.\d+\.\d+(?:-([a-z0-9-]+))?(?:@|$)",
+                          re.I)
+FROM_RE = re.compile(r"(?mi)^\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?")
+# an ENV instruction that assigns LP_NUM_THREADS (`ENV LP_NUM_THREADS=4 ...`, `ENV A=1 LP_NUM_THREADS=4`, the legacy
+# `ENV LP_NUM_THREADS 4`); continuations unfolded first. ARG is build time only: not the container's env.
+SETS_LP_RE = re.compile(rf"(?mi)^\s*ENV\s+(?:{RENDER_THREADS}(?:\s|=)|(?:[^\n]*\s)?{RENDER_THREADS}=)")
 
 
 def render_threads_value(cpus) -> int | None:
-    """LP_NUM_THREADS for a CPU cap: the cap rounded up, at least 1; None without a cap."""
+    """LP_NUM_THREADS for a CPU cap: the cap rounded up, at least 1; None without a (finite, positive) cap."""
+    if isinstance(cpus, bool):
+        return None
     try:
         c = float(cpus)
     except (TypeError, ValueError):
         return None
-    return max(1, math.ceil(c)) if c > 0 else None
+    return max(1, math.ceil(c)) if math.isfinite(c) and c > 0 else None
 
 
-def dockerfile_sets_threads(path: Path, depth: int = 0) -> bool:
-    """The Dockerfile, or an EFE base image it is built FROM (images/<name>/Dockerfile), sets LP_NUM_THREADS."""
-    if depth > 4 or not path.is_file():
+def _stages(text: str) -> list[tuple[str, str | None, str]]:
+    """[(base, stage name, body)] of a Dockerfile, comment lines dropped, `\\` continuations unfolded, the bases' global
+    ARG defaults substituted."""
+    text = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    text = re.sub(r"\\[ \t]*\r?\n", " ", text)
+    ms = list(FROM_RE.finditer(text))
+    args = dict(re.findall(r"(?mi)^\s*ARG\s+(\w+)=(\S+)", text[:ms[0].start()] if ms else ""))   # global ARG defaults
+
+    def base(ref: str) -> str:
+        return re.sub(r"\$\{(\w+)\}|\$(\w+)", lambda v: args.get(v.group(1) or v.group(2), v.group(0)), ref).strip("\"'")
+    return [(base(m.group(1)), (m.group(2) or "").lower() or None,
+             text[m.end():ms[k + 1].start() if k + 1 < len(ms) else len(text)]) for k, m in enumerate(ms)]
+
+
+def image_ref_sets_threads(ref: str, depth: int = 0) -> bool:
+    """An EFE base image reference whose Dockerfile stage (its tag's stage suffix, else the last) sets LP_NUM_THREADS."""
+    m = EFE_IMAGE_RE.match(ref or "")
+    return bool(m) and dockerfile_sets_threads(IMAGES / m.group(1) / "Dockerfile", m.group(2), depth + 1)
+
+
+def dockerfile_sets_threads(path: Path, stage: str | None = None, depth: int = 0) -> bool:
+    """The Dockerfile's stage (`stage`, else the last), or what it is built FROM (an earlier stage of the file, or an EFE
+    base image: images/<name>/Dockerfile), sets LP_NUM_THREADS in the container's environment."""
+    if depth > 6 or not path.is_file():
         return False
-    text = path.read_text()
-    if SETS_LP_RE.search(text):
-        return True
-    return any(dockerfile_sets_threads(IMAGES / m / "Dockerfile", depth + 1) for m in EFE_IMAGE_RE.findall(text))
+    st = _stages(path.read_text())
+    named = {n: (b, body) for b, n, body in st if n}
+    if stage and stage.lower() in named:
+        base, body = named[stage.lower()]
+    elif st:
+        base, body = st[-1][0], st[-1][2]
+    else:
+        return False
+    while True:
+        if SETS_LP_RE.search(body):
+            return True
+        if base.lower() in named and depth < 6:        # FROM an earlier stage of the same file
+            base, body = named[base.lower()]
+            depth += 1
+            continue
+        return image_ref_sets_threads(base, depth)
 
 
 def _block_value(block: list[str], key: str, indent: int) -> str | None:
@@ -414,35 +453,38 @@ def _block_value(block: list[str], key: str, indent: int) -> str | None:
 
 
 def image_sets_threads(block: list[str], name: str, compose_dir: Path | None) -> bool:
-    """The service's image sets LP_NUM_THREADS (its build's Dockerfile, main's Dockerfile next to the compose file, or an
-    `image:` of an EFE base image): an ENV there is the image's own choice, kept (a compose value would override it)."""
+    """The service's image sets LP_NUM_THREADS: an `image:` of an EFE base image, or the Dockerfile it is built from
+    (`build:`; main: the Dockerfile next to the compose file, Harbor's build). An ENV there is the image's own choice and
+    is kept (a compose value would override it)."""
     if compose_dir is None:
         return False
     img = _block_value(block, "image", 4)
-    if img:
-        m = EFE_IMAGE_RE.search("FROM " + img)
-        return bool(m) and dockerfile_sets_threads(IMAGES / m.group(1) / "Dockerfile")
-    ctx = _block_value(block, "build", 4) or _block_value(block, "context", 6)
-    if ctx is None and name != "main":
+    if img and image_ref_sets_threads(img):
+        return True
+    if not any(re.match(r"^    build:", ln) for ln in block) and name != "main":
         return False
-    df = (compose_dir / (ctx or ".")) / (_block_value(block, "dockerfile", 6) or "Dockerfile")
-    return dockerfile_sets_threads(df)
+    ctx = _block_value(block, "build", 4) or _block_value(block, "context", 6) or "."
+    return dockerfile_sets_threads((compose_dir / ctx) / (_block_value(block, "dockerfile", 6) or "Dockerfile"),
+                                   _block_value(block, "target", 6))
+
+
+def _indent(ln: str) -> int:
+    return len(ln) - len(ln.lstrip(" "))
 
 
 def render_threads(text: str, cpus_of: dict, compose_dir: Path | None = None) -> str:
     """`LP_NUM_THREADS: "<ceil(cpus)>"` (generated lines) in the environment of every service of `text` with a CPU cap in
     cpus_of ({service: cpus}), except the monitor and a service that already sets it (its environment or its image)."""
     lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
     try:
         i, j = services_span(lines)
     except ValueError:
         return text
     for name, k0, k1 in reversed(service_blocks(lines, i, j)):
         n = render_threads_value(cpus_of.get(name))
-        block = lines[k0:k1]
-        if name == "rcb_monitor" or n is None or any(
-                re.match(rf"^\s+(-\s*)?[\"']?{RENDER_THREADS}[\"']?\s*[:=]", ln) for ln in block) \
-                or image_sets_threads(block, name, compose_dir):
+        if name == "rcb_monitor" or n is None or image_sets_threads(lines[k0:k1], name, compose_dir):
             continue
         ek = has_key(lines, k0, k1, "environment")
         if ek is None:
@@ -451,9 +493,21 @@ def render_threads(text: str, cpus_of: dict, compose_dir: Path | None = None) ->
         rest = lines[ek].split(":", 1)[1].strip()
         if rest and not rest.startswith("#"):
             raise ValueError(f"service {name}: inline environment; use a block mapping or list")
-        child = next((ln for ln in lines[ek + 1:k1] if ln.strip() and not ln.lstrip().startswith("#")), "")
-        lines.insert(ek + 1, f"      - {RENDER_THREADS}={n}   {MARK}\n" if child.lstrip().startswith("- ")
-                     else f'      {RENDER_THREADS}: "{n}"   {MARK}\n')
+        # the environment's own entries: deeper than the key, or a list at the key's own indent
+        ent, k = [], ek + 1
+        while k < k1:
+            ln = lines[k]
+            if ln.strip() and not ln.lstrip().startswith("#"):
+                if not (_indent(ln) > 4 or (_indent(ln) == 4 and ln.lstrip().startswith("- "))):
+                    break
+                ent.append(ln)
+            k += 1
+        if any(re.match(rf"^\s*(-\s*)?[\"']?{RENDER_THREADS}[\"']?\s*([:=]|$)", ln.split(" #", 1)[0].rstrip() + "\n")
+               for ln in ent):
+            continue
+        pad = " " * (_indent(ent[0]) if ent else 6)
+        lines.insert(ek + 1, f"{pad}- {RENDER_THREADS}={n}   {MARK}\n" if ent and ent[0].lstrip().startswith("- ")
+                     else f'{pad}{RENDER_THREADS}: "{n}"   {MARK}\n')
     return "".join(lines)
 
 

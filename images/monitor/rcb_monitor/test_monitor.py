@@ -2164,7 +2164,54 @@ def test_render_threads():
         check(inject.strip_generated(out.splitlines(keepends=True)) == text.splitlines(keepends=True),
               "strip_generated removes exactly what render_threads added")
         check(inject.render_threads_value(0.25) == 1 and inject.render_threads_value(None) is None
-              and inject.render_threads_value(16) == 16, "the value: ceil, at least 1, none without a cap")
+              and inject.render_threads_value(16) == 16 and inject.render_threads_value("inf") is None
+              and inject.render_threads_value(True) is None, "the value: ceil, at least 1, none without a finite cap")
+        # indentation follows the environment's own entries (4-space steps, a list at the key's indent); a bare
+        # pass-through item counts as set; an inline environment is refused; no trailing newline at the end of the file
+        t2 = ("services:\n  a:\n    cpus: 2\n    environment:\n        A: \"1\"\n  b:\n    cpus: 2\n    environment:\n"
+              "    - A=1\n  c:\n    cpus: 2\n    environment:\n      - LP_NUM_THREADS\n  d:\n    cpus: 3\n    environment:")
+        o2 = inject.render_threads(t2, {"a": 2, "b": 2, "c": 2, "d": 3}, d)
+        check(f'        LP_NUM_THREADS: "2"   {M}\n        A: "1"' in o2 and f"    - LP_NUM_THREADS=2   {M}\n    - A=1" in o2
+              and o2.count("LP_NUM_THREADS") == 4 and o2.endswith(f'environment:\n      LP_NUM_THREADS: "3"   {M}\n'),
+              f"indentation / pass-through / end of file:\n{o2}")
+        try:
+            inject.render_threads("services:\n  a:\n    cpus: 2\n    environment: {A: 1}\n", {"a": 2}, d)
+            check(False, "an inline environment is refused")
+        except ValueError:
+            pass
+        # Dockerfiles: ENV in the final (or --target) stage, continuations, earlier stages and global ARGs followed;
+        # ARG and a mere reference are not a setting
+        cases = {"FROM x\nENV A=1 \\\n  LP_NUM_THREADS=4\n": True, "FROM x\nARG LP_NUM_THREADS=4\n": False,
+                 "FROM x\nENV B=${LP_NUM_THREADS}\n": False, "FROM x AS s\nENV LP_NUM_THREADS 2\nFROM y\n": False,
+                 "ARG BASE=s\nFROM x AS s\nENV LP_NUM_THREADS=2\nFROM ${BASE} AS t\nRUN true\n": True}
+        for k, (body, want) in enumerate(cases.items()):
+            (d / f"D{k}").write_text(body)
+            check(inject.dockerfile_sets_threads(d / f"D{k}") is want, f"Dockerfile {body!r}: sets LP_NUM_THREADS = {want}")
+        (d / "D0").write_text("FROM x AS s\nENV LP_NUM_THREADS=2\nFROM y AS t\n")
+        check(inject.dockerfile_sets_threads(d / "D0", "s") and not inject.dockerfile_sets_threads(d / "D0"),
+              "a --target stage is the image")
+        check(inject.image_ref_sets_threads("ghcr.io/mll-lab-nu/efe:metaworld-0.1.0") is False,
+              "an EFE base image without LP_NUM_THREADS")
+        # write_compose: main from [environment] cpus, a sidecar from its cpus; the separate verifier's main from
+        # [verifier.environment] alone when the table exists (no cpus there: no cap, nothing written), else [environment];
+        # a second run changes nothing
+        for vt, want in (("", '"4"'), ("[verifier.environment]\ncpus = 2\n", '"2"'), ("[verifier.environment]\nmemory_mb = 1\n", None)):
+            task = d / "t" / "x-standard"
+            shutil.rmtree(d / "t", ignore_errors=True)
+            (task / "environment").mkdir(parents=True)
+            (task / "tests").mkdir()
+            (task / "task.toml").write_text(f"[environment]\ncpus = 4\nmemory_mb = 4096\n{vt}")
+            (task / "environment" / "docker-compose.yaml").write_text("services:\n  main:\n    pids_limit: 64\n  sim:\n"
+                                                                       "    cpus: 1.5\n    image: x\n")
+            (task / "tests" / "docker-compose.yaml").write_text("services:\n  main:\n    shm_size: 1gb\n")
+            new = inject.write_compose(task, {"main": {"pids": 64}, "sim": {"cpus": 1.5}})
+            tc = (task / "tests" / "docker-compose.yaml").read_text()
+            check(f'      LP_NUM_THREADS: "4"   {M}' in new.split("  sim:")[0] and f'      LP_NUM_THREADS: "2"   {M}' in new.split("  sim:")[1],
+                  f"write_compose: main 4, sim ceil(1.5) = 2:\n{new}")
+            check((f'LP_NUM_THREADS: {want}' in tc) if want else "LP_NUM_THREADS" not in tc, f"verifier ({vt!r}): {tc}")
+            before = {f: f.read_bytes() for f in (task / "environment" / "docker-compose.yaml", task / "tests" / "docker-compose.yaml")}
+            inject.write_compose(task, {"main": {"pids": 64}, "sim": {"cpus": 1.5}})
+            check(all(f.read_bytes() == b for f, b in before.items()), "write_compose is idempotent")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
